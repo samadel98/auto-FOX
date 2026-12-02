@@ -166,13 +166,16 @@ def _best_iteration(
     """Return the iteration with the lowest error.
 
     With more than one parameter set per iteration,
-    only the errors of parameter set **i** are considered.
+    only the errors of parameter set ``i % n_sets`` are considered:
+    the PES descriptor ``f"{name}.{i}"`` belongs to parameter set ``i % n_sets``
+    (and, for a state-averaged :class:`~FOX.armc.CMAES` fit, to molecule ``i // n_sets``).
 
     """
     if sum_error is not None:
         err = aux_error[sum_error]
     elif n_sets > 1:
-        columns = [k for k in aux_error.columns if k.rpartition('.')[2] == str(i)]
+        columns = [k for k in aux_error.columns
+                   if int(k.rpartition('.')[2]) % n_sets == i % n_sets]
         err = aux_error[columns]
     else:
         err = aux_error
@@ -202,6 +205,8 @@ def get_best(
         and for runs with more than one parameter set per iteration
         (:class:`~FOX.armc.ARMCPT` and :class:`~FOX.armc.CMAES`),
         in which case it is the index of the parameter set.
+        For a state-averaged :class:`~FOX.armc.CMAES` fit with :math:`n` candidates,
+        PES descriptor ``i = m * n + c`` belongs to molecule ``m`` and candidate ``c``.
     sum_error : :class:`str` or :class:`list[str] <list>`, optional
         Sum all the given aux errors for a given iteration when determining an optimum.
         If :data:`None`, sum over all aux errors.
@@ -237,7 +242,7 @@ def get_best(
     if not isinstance(prop, NDFrame):
         df = prop[j]
         if n_sets > 1 and full_name == 'param':
-            df = df[i]  # One column per parameter set
+            df = df[i % n_sets]  # One column per parameter set
     elif n_sets > 1 and len(prop) == n_sets * len(aux_error):
         # One row per parameter set (older .hdf5 files)
         df = prop.iloc[j * n_sets + i]

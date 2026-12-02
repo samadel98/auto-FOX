@@ -316,11 +316,14 @@ def get_package(dct: JobMapping, phi: Iterable) -> Tuple[PackageManager, Tuple[M
         data[k] = []
         kwargs = validate_sub_job(v)
 
+        # One settings block holds for all molecules
         s_list = kwargs['settings']
         if len(s_list) == 1:
-            kwargs['settings'] = [s_list[0].copy() for _ in mol_list]
-        else:
-            assert len(s_list) == len(mol_list)
+            s_list = [s_list[0].copy() for _ in mol_list]
+        elif len(s_list) != len(mol_list):
+            raise ValueError(f"`job.{k}.settings` expected a single block or one per molecule "
+                             f"({len(mol_list)}); observed number of blocks: {len(s_list)}")
+        kwargs['settings'] = s_list
 
         for _ in phi:
             for i, mol in enumerate(mol_list):

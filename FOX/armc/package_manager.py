@@ -446,10 +446,21 @@ class PackageManager(PackageManagerABC):
             full_name_map.clear()
 
     def update_settings(self, dct_seq: Sequence[dict[str, pd.DataFrame]]) -> None:
-        """Update all forcefield parameter blocks in this instance's CP2K settings."""
+        """Update all forcefield parameter blocks in this instance's CP2K settings.
+
+        **dct_seq** holds the parameters of every parameter set;
+        with more jobs than parameter sets the ``i``-th job gets parameter set
+        ``i % len(dct_seq)`` (*e.g.* every molecule of :class:`~FOX.armc.ARMC`,
+        or every molecule of every candidate of :class:`~FOX.armc.CMAES`).
+
+        """
+        dct_seq = list(dct_seq)
+        if not dct_seq:
+            return
         for job_list in self.values():
-            for job, dct in zip(job_list, dct_seq):
-                job['settings'].update(dct)
+            for i, job in enumerate(job_list):
+                dct = dct_seq[i % len(dct_seq)]
+                job['settings'].update({k: v.copy() for k, v in dct.items()})
 
     @overload
     @staticmethod

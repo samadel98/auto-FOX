@@ -68,9 +68,22 @@ class AtomsFromPSF:
         """Update the :attr:`MultiMolecule.atoms` of **mol_list**."""
         if mol_list is None:
             return
+        mol_list = list(mol_list)
+
         # A single .psf file holds for all molecules: the copies of one molecule that
-        # :class:`~FOX.armc.ARMCPT` and :class:`~FOX.armc.CMAES` run, one per parameter set
-        atom_dicts = self.atom_dict if len(self.atom_dict) != 1 else repeat(self.atom_dict[0])
+        # :class:`~FOX.armc.ARMCPT` and :class:`~FOX.armc.CMAES` run, one per parameter set.
+        # With one .psf file per molecule and several copies of every molecule
+        # (the candidates of a state-averaged :class:`~FOX.armc.CMAES` fit),
+        # the copies are ordered by molecule.
+        n_psf = len(self.atom_dict)
+        atom_dicts: Iterable[AtomMapping]
+        if n_psf == 1:
+            atom_dicts = repeat(self.atom_dict[0])
+        elif len(mol_list) > n_psf and len(mol_list) % n_psf == 0:
+            n_copies = len(mol_list) // n_psf
+            atom_dicts = (dct for dct in self.atom_dict for _ in range(n_copies))
+        else:
+            atom_dicts = self.atom_dict
         for atom_dict, mol in zip(atom_dicts, mol_list):
             if mol is not None:  # `None` if the job crashed
                 mol.atoms_alias = atom_dict

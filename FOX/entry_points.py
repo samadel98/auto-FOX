@@ -185,11 +185,15 @@ def main_armc_report(args: Optional[list] = None) -> None:
     acceptance: pd.DataFrame = from_hdf5(filename, 'acceptance')
     if n_sets > 1:
         # The total error of every parameter set, the PES descriptors being `f"{name}.{i}"`
-        error = aux_error.T.groupby(lambda k: int(k.rpartition('.')[2])).sum(min_count=1).T
+        # with `i % n_sets` the parameter set (and `i // n_sets` the molecule of a
+        # state-averaged CMA-ES fit)
+        error = aux_error.T.groupby(
+            lambda k: int(k.rpartition('.')[2]) % n_sets
+        ).sum(min_count=1).T
         j_best, i_best = np.unravel_index(int(np.nanargmin(error.values)), error.shape)
         j, i_set = int(j_best), int(i_best)
         lowest = error.iat[j, i_set]
-        pes_names = [k for k in pes_names if k.rpartition('.')[2] == str(i_set)]
+        pes_names = [k for k in pes_names if int(k.rpartition('.')[2]) % n_sets == i_set]
     else:
         error = aux_error.sum(axis=1, skipna=False).to_frame('error')
         j, i_set = int(error['error'].idxmin()), 0
