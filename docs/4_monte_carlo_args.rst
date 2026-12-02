@@ -855,7 +855,8 @@ Settings related to the Monte Carlo procedure itself.
         followed by an MD simulation) still run in order.
 
         For :class:`~FOX.armc.CMAES` an iteration runs one job per candidate
-        (:attr:`monte_carlo.popsize`).
+        (:attr:`monte_carlo.popsize`) and molecule, so ``n_jobs`` equal to
+        :attr:`~monte_carlo.popsize` times the number of molecules runs a whole generation at once.
 
         Every job uses as many cores as its own settings ask for,
         so pick ``n_jobs`` such that ``n_jobs`` times the cores of a single job

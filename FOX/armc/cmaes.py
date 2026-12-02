@@ -103,7 +103,18 @@ class CMAES(ARMC):
     the CMA-ES, from which a calculation is restarted, and the ``"cmaes_offset"`` and
     ``"cmaes_transform"`` datasets hold the map from the CMA-ES to the parameters.
 
-    Only a single molecule is supported; :class:`CMAES` does not do state-averaged fits.
+    With more than one molecule (``job.molecule``) the fit is state-averaged:
+    every candidate runs one MD job per molecule and its error is the sum of the errors of
+    all molecules, so one parameter set is fitted to all of them at the same time.
+    ``n_jobs`` then counts the MD jobs of all molecules, so ``n_jobs = popsize * n_mol``
+    runs a whole generation at once.
+    The ``"aux_error"`` dataset of the .hdf5 file then holds one row per PES descriptor
+    and molecule (ordered by PES descriptor, then molecule) and one column per candidate;
+    the PES descriptor ``f"{name}.{i}"`` belongs to molecule ``i // popsize`` and
+    candidate ``i % popsize``.
+    Variable charges are not supported in a state-averaged fit yet,
+    as the net charge and charge constraints would hold for the first molecule only;
+    the charges must be frozen.
 
     .. _`arXiv:1604.00772`: https://arxiv.org/abs/1604.00772
 
@@ -135,10 +146,7 @@ class CMAES(ARMC):
 
     def __init__(self, popsize: Optional[int] = None, sigma: float = 0.1, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        if len(self.molecule) > 1:
-            raise NotImplementedError(f"{type(self).__name__!r} does not support more than "
-                                      "one molecule (state-averaged fits)")
-        elif len(self.phi) > 1:
+        if len(self.phi) > 1:
             raise ValueError(f"{type(self).__name__!r} expected a single 'phi.phi' value; "
                              f"observed number of values: {len(self.phi)}")
 
@@ -182,16 +190,39 @@ class CMAES(ARMC):
     # Turn the single parameter set of the input into one parameter set per candidate
 
     def _expand(self) -> None:
-        """Create one parameter set, job and PES descriptor per candidate."""
+        """Create one parameter set per candidate, and one job and PES descriptor per candidate and molecule.
+
+        The jobs and PES descriptors are ordered by molecule, then candidate:
+        the ``i``-th job runs molecule ``i // n`` with the parameters of candidate ``i % n``,
+        and so does the PES descriptor ``f"{name}.{i}"``.
+
+        """  # noqa: E501
         if self._n_candidates is not None:
             return
 
-        n_var = len(self._variable_index())
-        if n_var == 0:
+        idx = self._variable_index()
+        if len(idx) == 0:
             raise ValueError(f"{type(self).__name__!r} requires at least one variable parameter")
+        n_mol = len(self.molecule)
+        charge_like = self.param.CHARGE_LIKE  # type: ignore[attr-defined]
+        if n_mol > 1 and any(k[1] in charge_like for k in idx):
+            raise NotImplementedError(
+                f"{type(self).__name__!r} does not support variable charges with more than one "
+                "molecule (state-averaged fits): the net charge and charge constraints would "
+                "only hold for the first molecule; freeze the charges"
+            )
         n = self.n_candidates
 
         param = self.param
+        if len(param.param.columns) > 1:
+            # A state-averaged fit starts with one parameter set per molecule (see
+            # `dict_to_armc`), all with the same values; with the charges frozen they only
+            # differ in their atom counts. Every candidate holds one set for all molecules.
+            param.param = param.param[[0]]
+            param.param_old = param.param_old[[0]]
+            metadata = param.metadata.loc[:, [0]]
+            metadata.columns = metadata.columns.remove_unused_levels()
+            param.metadata = metadata
         param.set_n_columns(n)
         param.move_range = np.repeat(param.move_range[:1], n, axis=0)
         param._is_independent = True
@@ -205,21 +236,23 @@ class CMAES(ARMC):
         self.phi._gamma = np.repeat(self.phi.gamma[:1], n)
         self.phi._a_target = np.repeat(self.phi.a_target[:1], n)
 
+        # One job per molecule and candidate; `PackageManager.update_settings` gives
+        # the `i`-th job the parameters of candidate `i % n`
         data: Dict[str, List[Dict[str, Any]]] = {}
         for name, jobs in self.package_manager.items():
-            job = jobs[0]
             data[name] = [
                 {**job, 'settings': copy.deepcopy(job['settings']),
                  'molecule': job['molecule'].copy()}
-                for _ in range(n)
+                for job in jobs for _ in range(n)
             ]
         self.package_manager.data = data  # type: ignore[assignment]
 
+        # The input has one PES descriptor per molecule `m`: `f"{name}.{m}"`
         for attr in ('pes', 'pes_validation'):
             pes: Dict[str, Any] = {}
             for key, func in getattr(self, attr).items():
-                name, _, _ = key.rpartition('.')
-                pes.update((f'{name}.{i}', func) for i in range(n))
+                name, _, m = key.rpartition('.')
+                pes.update((f'{name}.{int(m) * n + i}', func) for i in range(n))
             setattr(self, attr, pes)
         self._n_candidates = n
 
@@ -402,6 +435,27 @@ class CMAES(ARMC):
     def acceptance(self) -> np.ndarray:
         """Create an empty 2D boolean array for holding the selected candidates."""
         return np.zeros((self.sub_iter_len, self.n_candidates), dtype=bool)
+
+    def get_aux_error(self, pes_dict: PesMapping, validation: bool = False) -> np.ndarray:
+        r"""Return the auxiliary error :math:`\Delta \varepsilon_{QM-MM}` of every candidate.
+
+        Returns
+        -------
+        :class:`np.ndarray[np.float64] <numpy.ndarray>`, shape :math:`(n, m k)`
+            The auxiliary errors of the :math:`n` candidates, for :math:`m` molecules and
+            :math:`k` PES descriptors (ordered by PES descriptor, then molecule).
+
+        """
+        ret = super().get_aux_error(pes_dict, validation=validation)
+        n_mol = len(self.molecule)
+        if n_mol == 1 or self._n_candidates is None:
+            return ret
+
+        # `ret` has one row per molecule and candidate (molecule `i // n`, candidate `i % n`)
+        n = self._n_candidates
+        if ret.size == 0:
+            return np.zeros((n, 0))
+        return ret.reshape(n_mol, n, -1).transpose(1, 2, 0).reshape(n, -1)
 
     def _error_totals(self, aux_error: np.ndarray) -> np.ndarray:
         """Return the total error of each candidate in **aux_error**."""
@@ -614,15 +668,16 @@ class CMAES(ARMC):
         if self._n_candidates is None:
             return ret
 
-        # Keep only the first candidate, as in the input
+        # Keep only the first candidate of every molecule, as in the input
+        n = self._n_candidates
         ret['param']['move_range'] = ret['param']['move_range'][:1]
         for k, v in ret['job'].items():
             if k not in {'molecule', 'type', 'lattice'}:
-                v['settings'] = v['settings'][:1]
+                v['settings'] = v['settings'][::n]
         for k in ('pes', 'pes_validation'):
             for v in ret[k].values():
-                v['kwargs'] = v['kwargs'][:1]
-                v['weight'] = v['weight'][:1]
+                v['kwargs'] = v['kwargs'][::n]
+                v['weight'] = v['weight'][::n]
                 if v['ref'] is not None:
-                    v['ref'] = v['ref'][:1]
+                    v['ref'] = v['ref'][::n]
         return ret

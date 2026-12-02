@@ -47,6 +47,40 @@ def _get_cmaes(
     return armc, job_kwargs
 
 
+def _get_cmaes_multi(
+    path: Path, folder: str, seed: int = 1, *, n_mol: int = 2, n_results: int = 4,
+    **mc_kwargs: Any,
+) -> Tuple[CMAES, Dict[str, Any]]:
+    """Construct a short state-averaged CMA-ES run with 3 candidates per generation.
+
+    The **n_mol** molecules are copies of the same system, with frozen charges and
+    a PES weight of ``m + 1`` for molecule ``m``.
+    Every molecule of a candidate gets the same (unrelated) MD results of an ARMC-PT run,
+    so the errors of molecule ``m`` are those of molecule 0 times ``m + 1``.
+
+    """
+    with open(PATH / 'armc_ref.yaml', 'r') as f:
+        dct = yaml.load(f.read(), Loader=UniqueLoader)
+    dct['job']['molecule'] = n_mol * [dct['job']['molecule']]
+    dct['psf']['str_file'] = n_mol * [dct['psf']['str_file']]
+    charge = dct['param']['charge']
+    dct['param']['charge'] = {
+        'param': 'charge',
+        'frozen': {k: v for k, v in charge.items() if k not in {'param', 'constraints'}},
+    }
+    dct['pes']['rdf']['weight'] = [float(m + 1) for m in range(n_mol)]
+    dct['monte_carlo'].update(
+        type='FOX.armc.CMAES', popsize=3, iter_len=4, sub_iter_len=2,
+        path=str(path), folder=folder, seed=seed,
+    )
+    dct['monte_carlo'].update(mc_kwargs)
+    armc, job_kwargs = dict_to_armc(dct)
+    assert isinstance(armc, CMAES)
+    results = load_results(ARMCPT_REF, n=3)[1:1 + n_results]
+    armc.package_manager.hook = iter([n_mol * r for r in results])
+    return armc, job_kwargs
+
+
 class _Interrupt(Exception):
     """Raised by :func:`_interrupt_after` to simulate an interrupted calculation."""
 
@@ -397,6 +431,135 @@ def test_cmaes_crash_all(tmp_path: Path) -> None:
     assertion.contains((tmp_path / 'run' / 'armc.log').read_text(), "all MD jobs crashed")
 
 
+def test_cmaes_multi_mol(tmp_path: Path) -> None:
+    """Test a state-averaged CMA-ES run with two molecules."""
+    armc, job_kwargs = _get_cmaes_multi(tmp_path, 'run')
+    run_armc(armc, restart=False, **job_kwargs)
+    assertion.assert_(next, armc.package_manager.hook, exception=StopIteration)
+    assertion.eq(armc.n_candidates, 3)
+
+    # The same run with molecule 0 only
+    armc1, job_kwargs1 = _get_cmaes_multi(tmp_path, 'single', n_mol=1)
+    run_armc(armc1, restart=False, **job_kwargs1)
+
+    with h5py.File(tmp_path / 'run' / 'armc.hdf5', 'r') as f, \
+            h5py.File(tmp_path / 'single' / 'armc.hdf5', 'r') as f1:
+        aux_error = f['aux_error'][:]
+        acceptance = f['acceptance'][:].reshape(-1, 3)
+        index = [k.decode() for k in f['aux_error'].attrs['index']]
+        assertion.eq(f['validation/aux_error'].size, 2 * f1['validation/aux_error'].size)
+        np.testing.assert_array_equal(f['param'][:], f1['param'][:])
+        np.testing.assert_array_equal(aux_error[:, :, :1], f1['aux_error'][:])
+        initial_error = f.attrs['initial_error']
+    with h5py.File(tmp_path / 'run' / 'armc.xyz.hdf5', 'r') as f:
+        assertion.eq(len(f.keys()), 6)
+
+    # One row per PES descriptor and molecule, one column per candidate; descriptor
+    # `f"rdf.{m * 3 + c}"` belongs to molecule `m` and candidate `c`.
+    # Molecule 1 has twice the PES weight of molecule 0, and the same MD results,
+    # so the pairing of PES descriptors, molecules and MD jobs shows in its errors.
+    assertion.eq(aux_error.shape, (2, 2, 2, 3))
+    assertion.eq(index, [f'rdf.{i}' for i in range(6)])
+    np.testing.assert_allclose(aux_error[:, :, 1], 2 * aux_error[:, :, 0], rtol=1e-12)
+
+    # Every candidate is ranked by its error summed over both molecules;
+    # as the sum is 3 times the error of molecule 0, the candidates are the same as above
+    error = aux_error.sum(axis=2).reshape(-1, 3)
+    np.testing.assert_array_equal(acceptance.argmax(axis=1), error.argmin(axis=1))
+    assertion.isclose(initial_error, error[0, 0])
+
+    # The MD jobs are ordered by molecule, then candidate,
+    # each with the parameters of its candidate and the .psf file of its molecule
+    jobs = armc.package_manager['md']
+    assertion.eq(len(jobs), 6)
+    for i, job in enumerate(jobs):
+        lj = job['settings']['lennard_jones']
+        param = armc.param.param[i % 3]['lennard_jones']
+        for (prm, atoms), value in param.items():
+            assertion.isclose(lj.at[prm, atoms], value)
+        assertion.eq(Path(job['settings']['psf']).name, f'mol.{i // 3}.psf')
+
+
+def test_cmaes_multi_mol_restart(tmp_path: Path) -> None:
+    """Test that a restarted state-averaged CMA-ES run equals an uninterrupted one."""
+    armc1, job_kwargs1 = _get_cmaes_multi(tmp_path, 'ref')
+    run_armc(armc1, restart=False, **job_kwargs1)
+
+    armc2, job_kwargs2 = _get_cmaes_multi(tmp_path, 'restart')
+    armc2.package_manager.hook = _interrupt_after(armc2.package_manager.hook, 3)
+    with pytest.raises(_Interrupt):
+        run_armc(armc2, restart=False, **job_kwargs2)
+
+    armc3, job_kwargs3 = _get_cmaes_multi(tmp_path, 'restart', seed=2)
+    armc3.package_manager.hook = iter([2 * r for r in load_results(ARMCPT_REF, n=3)[4:5]])
+    run_armc(armc3, restart=True, **job_kwargs3)
+    assertion.assert_(next, armc3.package_manager.hook, exception=StopIteration)
+
+    with h5py.File(tmp_path / 'ref' / 'armc.hdf5', 'r') as f1, \
+            h5py.File(tmp_path / 'restart' / 'armc.hdf5', 'r') as f2:
+        for key in ('param', 'acceptance', 'phi', 'aux_error', 'validation/aux_error'):
+            np.testing.assert_array_equal(f1[key][:], f2[key][:], err_msg=key)
+        assertion.eq(f1.attrs['initial_error'], f2.attrs['initial_error'])
+
+
+def test_cmaes_multi_mol_yaml(tmp_path: Path) -> None:
+    """Test :meth:`CMAES.to_yaml_dict` of a state-averaged run: one job and PES per molecule."""
+    armc, job_kwargs = _get_cmaes_multi(tmp_path, 'run')
+    hook, armc.package_manager.hook = armc.package_manager.hook, None
+    dct1 = armc.to_yaml_dict()
+
+    armc.package_manager.hook = hook
+    run_armc(armc, restart=False, **job_kwargs)
+    armc.package_manager.hook = None
+    dct2 = armc.to_yaml_dict()
+    assertion.eq(yaml.dump(_without_floats(dct1)), yaml.dump(_without_floats(dct2)))
+    assertion.eq(len(dct2['job']['molecule']), 2)
+    assertion.eq(len(dct2['job']['md']['settings']), 2)
+    assertion.eq(dct2['pes']['rdf']['weight'], [1.0, 2.0])
+
+    armc2, _ = dict_to_armc(dct2)
+    assert isinstance(armc2, CMAES)
+    assertion.eq(len(armc2.molecule), 2)
+
+
+def test_cmaes_multi_mol_report(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Test :func:`FOX.entry_points.main_armc_report` with a state-averaged CMA-ES run."""
+    armc, job_kwargs = _get_cmaes_multi(tmp_path, 'run')
+    run_armc(armc, restart=False, **job_kwargs)
+    hdf5 = tmp_path / 'run' / 'armc.hdf5'
+
+    with h5py.File(hdf5, 'r') as f:
+        param = f['param'][:].reshape(-1, 3, f['param'].shape[-1])
+        error = f['aux_error'][:].sum(axis=2).reshape(-1, 3)
+    j, i = np.unravel_index(np.argmin(error), error.shape)
+
+    main_armc_report([str(hdf5), '-o', str(tmp_path / 'report'), '--no-plots'])
+    out = capsys.readouterr().out
+    assertion.contains(out, f"Lowest error: {error[j, i]:.6g} "
+                            f"(super-iteration {j // 2}, sub-iteration {j % 2}, "
+                            f"parameter set {i})")
+    best = pd.read_csv(tmp_path / 'report' / 'best_param.csv', index_col=[0, 1, 2]).squeeze()
+    np.testing.assert_allclose(best.values, param[j, i])
+
+    # The RDF of molecule 1 of the best candidate
+    rdf = get_best(hdf5, 'rdf', i=3 + int(i))
+    rdf_ref = from_hdf5(hdf5, f'rdf.{3 + int(i)}')
+    np.testing.assert_allclose(rdf.values, rdf_ref[int(j)].values)
+
+
+def test_cmaes_multi_mol_charge_raise(tmp_path: Path) -> None:
+    """Test that a state-averaged CMA-ES fit rejects variable charges."""
+    with open(PATH / 'armc_ref.yaml', 'r') as f:
+        dct = yaml.load(f.read(), Loader=UniqueLoader)
+    dct['job']['molecule'] = 2 * [dct['job']['molecule']]
+    dct['psf']['str_file'] = 2 * [dct['psf']['str_file']]
+    del dct['param']['charge']['constraints'][0]  # `$LIGAND` needs a single .psf file
+    dct['monte_carlo'].update(type='FOX.armc.CMAES', popsize=3, path=str(tmp_path))
+    armc, job_kwargs = dict_to_armc(dct)
+    with pytest.raises(NotImplementedError, match='variable charges'):
+        run_armc(armc, restart=False, **job_kwargs)
+
+
 def test_atoms_from_psf() -> None:
     """Test that a single .psf file sets the atom aliases of every molecule."""
     mol = MultiMolecule(np.zeros((1, 2, 3)), atoms={'C': [0], 'O': [1]})
@@ -412,3 +575,10 @@ def test_atoms_from_psf() -> None:
     mol_list2 = [mol.copy(), mol.copy()]
     AtomsFromPSF(atom_dict, atom_dict2)(mol_list2)
     assertion.eq([list(m.atoms_alias) for m in mol_list2], [['CG2O3'], ['OG2D2']])
+
+    # With several copies of every molecule (a state-averaged CMA-ES fit),
+    # ordered by molecule, every copy gets the .psf file of its molecule
+    mol_list3 = [mol.copy(), None, mol.copy(), mol.copy(), mol.copy(), None]
+    AtomsFromPSF(atom_dict, atom_dict2)(mol_list3)
+    aliases = [None if m is None else list(m.atoms_alias) for m in mol_list3]
+    assertion.eq(aliases, [['CG2O3'], None, ['CG2O3'], ['OG2D2'], ['OG2D2'], None])

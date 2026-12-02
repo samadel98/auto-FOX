@@ -513,7 +513,12 @@ Some differences:
   so their error is stored (``"initial_error"``) without an extra MD job.
 * Besides the criteria of :attr:`monte_carlo.stop`, the run stops
   once the CMA-ES itself has converged (*e.g.* when its step size has become negligible).
-* A single molecule is supported; state-averaged fits require :class:`~FOX.armc.ARMC`.
+* With more than one molecule (:attr:`job.molecule`) the fit is state-averaged, as in ARMC:
+  every candidate runs one MD job per molecule and is ranked by its error summed over all
+  molecules, so one parameter set is fitted to all molecules at the same time.
+  A generation then has :attr:`~monte_carlo.popsize` times the number of molecules MD jobs,
+  and :attr:`monte_carlo.n_jobs` counts all of them.
+  The charges must be frozen in a state-averaged CMA-ES fit.
 * The .hdf5 file has one parameter set per candidate, like ARMC-PT:
   ``"acceptance"`` marks the candidates that were used to update the distribution
   and ``"phi"`` holds the step size.

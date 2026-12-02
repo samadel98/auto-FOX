@@ -75,6 +75,11 @@ Unreleased
 * Fix restarts with ``n_jobs`` > 1 in a folder with kept jobs giving a new job the name of an
   existing folder, which made that job fail.
 * Fix the memory used by PLAMS >= 2025 growing with every MD job when ``keep_files`` is ``False``.
+* Add state-averaged fits to ``FOX.armc.CMAES``: with more than one molecule every candidate
+  runs one MD job per molecule and is ranked by its error summed over all molecules.
+  The charges must be frozen in such a fit.
+* Fix ARMC input with more than one molecule and a single ``job.*.settings`` block raising
+  an ``IndexError``.
 * Add ``MultiMolecule.init_msd``, the mean squared displacement averaged over all time origins,
   and ``MultiMolecule.init_diffusion_coefficient``, self-diffusion coefficients from its slope.
   Both unwrap periodic trajectories with ``periodic``, and both work as ARMC PES descriptors.
